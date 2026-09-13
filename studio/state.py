@@ -5,6 +5,7 @@
 # Mutations are protected by job._lock. No endpoints, no UI — see §2.
 # ---------------------------------------------------------------------------
 """Job state and worker thread (verbatim from legacy gui.py L50-218)."""
+import os
 import threading
 import time
 from pathlib import Path
@@ -104,7 +105,7 @@ def run_job():
         log("info", f"Initialising Kokoro pipeline (lang={job.lang}, voice={job.voice})…")
         from kokoro import KPipeline
 
-        pipeline = KPipeline(lang_code=job.lang)
+        pipeline = KPipeline(lang_code=job.lang, device=os.environ.get("KOKORO_DEVICE") or None)
         with job._lock:
             job.status = "running"
 

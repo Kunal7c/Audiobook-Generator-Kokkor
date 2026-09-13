@@ -18,3 +18,9 @@ make_test_epub.py
 
 # SSH workaround (broken /etc ssh_config.d symlink)
 .sshcfg/
+
+# Local work-in-progress (kept out of the repo)
+.pi/
+.scratch/
+audiobook_ab/
+vampire/

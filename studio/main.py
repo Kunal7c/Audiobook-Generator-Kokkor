@@ -4,6 +4,18 @@
 # shared app. gui.py is a thin shim that calls main() from here.
 # ---------------------------------------------------------------------------
 import argparse
+import os
+
+# --- ROCm / MIOpen tuning (AMD GPU) ---------------------------------------
+# MIOpen's default "exhaustive" kernel search is pathologically slow on RDNA
+# (gfx11xx/gfx12xx): every unique tensor shape triggers a 5–60 s search.
+# "FAST" uses heuristics instead — negligible quality loss for TTS, ~100x
+# faster. Only matters when KOKORO_DEVICE=cuda; harmless on CPU.
+# See: github.com/remsky/Kokoro-FastAPI/issues/454
+# ---------------------------------------------------------------------------
+if os.environ.get("KOKORO_DEVICE") == "cuda":
+    os.environ.setdefault("MIOPEN_FIND_MODE", "FAST")
+    os.environ.setdefault("HCC_ENABLE", "0")
 
 import uvicorn
 

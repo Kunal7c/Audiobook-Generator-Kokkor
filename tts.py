@@ -45,6 +45,26 @@ AVAILABLE_VOICES = [
 ]
 
 
+def _device():
+    """Return the KPipeline device from $KOKORO_DEVICE, or None (auto).
+
+    None lets KPipeline pick cuda if available else cpu — so CPU builds are
+    untouched unless KOKORO_DEVICE is explicitly set (e.g. KOKORO_DEVICE=cuda).
+    """
+    return os.environ.get("KOKORO_DEVICE") or None
+
+
+def batch_size_from_env() -> int:
+    """Max chunks to combine per model call. From $KOKORO_BATCH_SIZE (default 10).
+
+    0 disables batching (legacy per-chunk behaviour).
+    """
+    try:
+        return max(0, int(os.environ.get("KOKORO_BATCH_SIZE", "10")))
+    except (TypeError, ValueError):
+        return 10
+
+
 # ---------------------------------------------------------------------------
 # Text extraction
 # ---------------------------------------------------------------------------
@@ -173,6 +193,171 @@ class StopRequested(Exception):
     pass
 
 
+def _to_np_audio(audio):
+    """Normalise a kokoro audio chunk (torch tensor or ndarray) to np.float32.
+
+    Returns None for empty/None chunks.
+    """
+    if audio is None or len(audio) == 0:
+        return None
+    if hasattr(audio, "detach"):
+        audio = audio.detach().cpu().numpy()
+    return np.asarray(audio, dtype=np.float32)
+
+
+def _entry_end_ts(entry: dict):
+    """Seconds at which the entry's last phoneme-bearing token ends.
+
+    From end_ts set by KPipeline.join_timestamps (seconds). None if the
+    timestamps were never joined (caller must treat as unsplittable).
+    """
+    for t in reversed(entry["tokens"]):
+        if t.phonemes:
+            return t.end_ts
+    return None
+
+
+def _chapter_entries(pipeline: KPipeline, paragraphs: list[str]) -> list[tuple]:
+    """Split a whole chapter into sentence entries for batched synthesis.
+
+    Returns [(para_idx, entry)] where entry = {"tokens", "chunks", "cost"}.
+    An entry is a sentence run (tokens up to terminal punctuation). cost is
+    the phoneme char count, which is exactly the KModel input-ids budget
+    (spaces are vocab tokens too, so raw char length == input-ids count).
+    """
+    SENT_END = set("!.?…:;")
+    entries: list[tuple] = []
+
+    def make_entry(tokens: list):
+        chunks = [(gs, ps, tks) for gs, ps, tks in pipeline.en_tokenize(tokens) if ps]
+        if not chunks:
+            return None
+        return {
+            "tokens": list(tokens),
+            "chunks": chunks,
+            "cost": sum(len(ps) for _, ps, _ in chunks),
+        }
+
+    for para_idx, paragraph in enumerate(paragraphs):
+        for piece in re.split(r"\n+", paragraph.strip()):
+            if not piece.strip():
+                continue
+            _, tokens = pipeline.g2p(piece)
+            group: list = []
+            group_cost = 0
+            for t in tokens:
+                group.append(t)
+                group_cost += len(t.phonemes or "")
+                if (t.phonemes or "") in SENT_END or group_cost > 510:
+                    e = make_entry(group)
+                    if e:
+                        entries.append((para_idx, e))
+                    group, group_cost = [], 0
+            if group:
+                e = make_entry(group)
+                if e:
+                    entries.append((para_idx, e))
+    return entries
+
+
+def _synth_chapter_batched(
+    pipeline: KPipeline,
+    paragraphs: list[str],
+    voice: str,
+    batch_size: int,
+):
+    """Batched synthesis of a whole chapter. Yields:
+
+      ("seg", audio)             — one raw model output (debug seg file)
+      ("para", para_idx, pieces)  — one completed paragraph's audio pieces
+
+    Sentences from ALL paragraphs are greedily packed into batches of
+    ≤510 phoneme chars (KModel's hard ALBERT cap) and ≤batch_size
+    sentences, so small paragraphs share model calls. Each batch is one
+    KModel.forward call; its audio is split back at paragraph boundaries via
+    token timestamps (pred_dur). A failed batch retries per-sentence
+    (legacy behaviour) so one odd batch never kills the chapter.
+    """
+    model = pipeline.model
+    pack = pipeline.load_voice(voice).to(model.device)
+    entries = _chapter_entries(pipeline, paragraphs)
+
+    # --- pack entries into batches (≤510 cost, ≤batch_size entries) ------
+    batches: list[list] = []
+    cur: list = []
+    cur_cost = 0
+    for entry in entries:
+        c = entry[1]["cost"]
+        new_cost = cur_cost + c + (1 if cur else 0)  # +1 space per join
+        if cur and (new_cost > 510 or len(cur) >= batch_size):
+            batches.append(cur)
+            cur, cur_cost = [], 0
+            new_cost = c
+        cur.append(entry)
+        cur_cost = new_cost
+    if cur:
+        batches.append(cur)
+
+    n_paras = len(paragraphs)
+    remaining = [0] * n_paras
+    for para_idx, _ in entries:
+        remaining[para_idx] += 1
+    para_pieces: list[list] = [[] for _ in range(n_paras)]
+    next_para = 0
+
+    for batch in batches:
+        for para_idx, _ in batch:
+            remaining[para_idx] -= 1
+        try:
+            all_tokens = [t for _, e in batch for t in e["tokens"]]
+            combined_ps = KPipeline.tokens_to_ps(all_tokens)
+            # KPipeline.infer is safe here: batches are capped at 510 chars,
+            # so its ref index pack[len(ps)-1] stays in range (<= 509) and the
+            # voice behaviour matches the legacy path exactly.
+            output = KPipeline.infer(model, combined_ps, pack, 1)
+            audio = _to_np_audio(output.audio)
+            if audio is not None:
+                yield ("seg", audio)
+                # Group the batch's entries into consecutive para runs
+                runs: list[tuple] = []
+                for para_idx, e in batch:
+                    if runs and runs[-1][0] == para_idx:
+                        runs[-1][1].append(e)
+                    else:
+                        runs.append((para_idx, [e]))
+                if len(runs) == 1:
+                    para_pieces[runs[0][0]].append(audio)
+                else:
+                    if output.pred_dur is not None:
+                        KPipeline.join_timestamps(all_tokens, output.pred_dur)
+                    cuts = []
+                    for para_idx, run_entries in runs[:-1]:
+                        ts = _entry_end_ts(run_entries[-1])
+                        if ts is None:
+                            raise RuntimeError("timestamps unavailable — cannot split batch")
+                        cuts.append(int(round(ts * SAMPLE_RATE)))
+                    if not all(0 <= s < len(audio) for s in cuts) or cuts != sorted(cuts):
+                        raise RuntimeError(f"bad split points {cuts} for {len(audio)} samples")
+                    starts = [0] + cuts
+                    ends = cuts + [len(audio)]
+                    for (para_idx, _), s, e in zip(runs, starts, ends):
+                        if e > s:
+                            para_pieces[para_idx].append(audio[s:e])
+        except Exception as exc:  # noqa: BLE001 — fall back, don't lose the para
+            print(f"    ⚠  Batch of {len(batch)} sentence(s) failed ({exc}); retrying per-sentence")
+            for para_idx, e in batch:
+                for chunk in e["chunks"]:
+                    chunk_output = KPipeline.infer(model, chunk[1], pack, 1)
+                    chunk_audio = _to_np_audio(chunk_output.audio)
+                    if chunk_audio is not None:
+                        yield ("seg", chunk_audio)
+                        para_pieces[para_idx].append(chunk_audio)
+        # Emit the paragraphs this batch completed, in order
+        while next_para < n_paras and remaining[next_para] == 0:
+            yield ("para", next_para, para_pieces[next_para])
+            next_para += 1
+
+
 def synthesise_chapter(
     pipeline: KPipeline,
     text: str,
@@ -182,6 +367,7 @@ def synthesise_chapter(
     verbose: bool = True,
     progress_cb=None,
     stop_event: threading.Event | None = None,
+    batch_size: int | None = None,
 ) -> Path:
     """
     Synthesise one chapter.
@@ -199,54 +385,85 @@ def synthesise_chapter(
         when the chapter WAV is written.
     - stop_event: threading.Event; if set, the chapter aborts cleanly
         (partial audio is saved, StopRequested is raised).
+    - batch_size: max phoneme-chunks to combine per KModel call (0 = legacy
+        one-call-per-chunk). None → $KOKORO_BATCH_SIZE (default 10).
     """
     chapter_dir.mkdir(parents=True, exist_ok=True)
+
+    if batch_size is None:
+        batch_size = batch_size_from_env()
+    use_batch = (
+        batch_size > 0
+        and pipeline.model is not None
+        and getattr(pipeline, "lang_code", "a") in "ab"
+    )
 
     paragraphs = [p.strip() for p in text.split("\n\n") if p.strip()]
     all_audio: list[np.ndarray] = []
     seg_index = 0
 
+    def add_paragraph(para_audio: list[np.ndarray]):
+        """Stitch a paragraph's audio pieces (tiny silence) into all_audio."""
+        if not para_audio:
+            return
+        para_combined = np.concatenate(
+            [chunk for pair in zip(
+                para_audio,
+                [text_to_silence(SILENCE_BETWEEN_SEGMENTS)] * len(para_audio)
+            ) for chunk in pair]
+        )
+        all_audio.append(para_combined)
+        # Silence between paragraphs
+        all_audio.append(text_to_silence(SILENCE_BETWEEN_PARAGRAPHS))
+
+    def para_progress(para_num: int, paragraph: str):
+        if progress_cb:
+            progress_cb({
+                "type": "para",
+                "para": para_num + 1,
+                "total_paras": len(paragraphs),
+                "preview": paragraph[:60].replace("\n", " "),
+            })
+
     try:
-        for para_num, paragraph in enumerate(paragraphs):
-            if stop_event is not None and stop_event.is_set():
-                raise StopRequested
-            if verbose:
-                preview = paragraph[:60].replace("\n", " ")
-                print(f"    Para {para_num + 1}/{len(paragraphs)}: {preview}…")
+        if use_batch:
+            # Chapter-level batching: small paragraphs share model calls
+            for event in _synth_chapter_batched(pipeline, paragraphs, voice, batch_size):
+                if stop_event is not None and stop_event.is_set():
+                    raise StopRequested
+                if event[0] == "seg":
+                    # Optionally save individual segment for debugging
+                    seg_path = chapter_dir / f"seg_{seg_index:04d}.wav"
+                    sf.write(str(seg_path), event[1], SAMPLE_RATE)
+                    seg_index += 1
+                    continue
+                _, para_num, para_audio = event
+                if verbose:
+                    preview = paragraphs[para_num][:60].replace("\n", " ")
+                    print(f"    Para {para_num + 1}/{len(paragraphs)}: {preview}…")
+                add_paragraph(para_audio)
+                para_progress(para_num, paragraphs[para_num])
+        else:
+            for para_num, paragraph in enumerate(paragraphs):
+                if stop_event is not None and stop_event.is_set():
+                    raise StopRequested
+                if verbose:
+                    preview = paragraph[:60].replace("\n", " ")
+                    print(f"    Para {para_num + 1}/{len(paragraphs)}: {preview}…")
 
-            para_audio: list[np.ndarray] = []
+                para_audio: list[np.ndarray] = []
+                for _, _, audio in pipeline(paragraph, voice=voice):
+                    audio = _to_np_audio(audio)
+                    if audio is None:
+                        continue
+                    para_audio.append(audio)
+                    # Optionally save individual segment for debugging
+                    seg_path = chapter_dir / f"seg_{seg_index:04d}.wav"
+                    sf.write(str(seg_path), audio, SAMPLE_RATE)
+                    seg_index += 1
 
-            generator = pipeline(paragraph, voice=voice)
-            try:
-                for _, _, audio in generator:
-                    if audio is not None and len(audio) > 0:
-                        para_audio.append(audio)
-                        # Optionally save individual segment for debugging
-                        seg_path = chapter_dir / f"seg_{seg_index:04d}.wav"
-                        sf.write(str(seg_path), audio, SAMPLE_RATE)
-                        seg_index += 1
-            except KeyboardInterrupt:
-                raise StopRequested
-
-            if para_audio:
-                # Stitch segments within a paragraph (tiny silence)
-                para_combined = np.concatenate(
-                    [chunk for pair in zip(
-                        para_audio,
-                        [text_to_silence(SILENCE_BETWEEN_SEGMENTS)] * len(para_audio)
-                    ) for chunk in pair]
-                )
-                all_audio.append(para_combined)
-                # Silence between paragraphs
-                all_audio.append(text_to_silence(SILENCE_BETWEEN_PARAGRAPHS))
-
-            if progress_cb:
-                progress_cb({
-                    "type": "para",
-                    "para": para_num + 1,
-                    "total_paras": len(paragraphs),
-                    "preview": paragraph[:60].replace("\n", " "),
-                })
+                add_paragraph(para_audio)
+                para_progress(para_num, paragraph)
 
     except (KeyboardInterrupt, StopRequested):
         # Save whatever audio was completed before the interrupt
@@ -365,6 +582,13 @@ def parse_args():
         help="Print chapter list from EPUB and exit (no TTS)"
     )
     parser.add_argument(
+        "--batch-size", type=int, default=None,
+        help=(
+            "Max phoneme-chunks to combine per model call (default: $KOKORO_BATCH_SIZE or 10; "
+            "0 disables batching). Batching cuts per-call overhead on GPU."
+        )
+    )
+    parser.add_argument(
         "--quiet", action="store_true",
         help="Suppress paragraph-level progress output"
     )
@@ -372,6 +596,12 @@ def parse_args():
 
 
 def main():
+    # ROCm / MIOpen tuning (AMD GPU) — must be set before torch loads.
+    # See studio/main.py for the rationale.
+    if os.environ.get("KOKORO_DEVICE") == "cuda":
+        os.environ.setdefault("MIOPEN_FIND_MODE", "FAST")
+        os.environ.setdefault("HCC_ENABLE", "0")
+
     args = parse_args()
 
     if args.list_voices:
@@ -413,7 +643,7 @@ def main():
     output_dir.mkdir(parents=True, exist_ok=True)
 
     print(f"🎙  Initialising Kokoro TTS  (lang={args.lang}, voice={args.voice})")
-    pipeline = KPipeline(lang_code=args.lang)
+    pipeline = KPipeline(lang_code=args.lang, device=_device())
 
     print(f"🔊 Synthesising {len(chapters)} chapter(s) → {output_dir}/\n")
 
@@ -432,6 +662,7 @@ def main():
                     chapter_dir=chapter_dir,
                     chapter_index=chapter_index,
                     verbose=not args.quiet,
+                    batch_size=args.batch_size,
                 )
             except StopRequested:
                 raise  # bubble up to outer handler

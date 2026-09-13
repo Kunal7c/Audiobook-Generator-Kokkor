@@ -7,6 +7,7 @@
 """FastAPI endpoints (verbatim from legacy gui.py L224-405)."""
 import hashlib
 import json
+import os
 import threading
 import time
 from pathlib import Path
@@ -240,7 +241,7 @@ def api_preview(req: PreviewReq):
         with _preview_lock:
             pipeline = _preview_pipeline.get(req.lang)
             if pipeline is None:
-                pipeline = KPipeline(lang_code=req.lang)
+                pipeline = KPipeline(lang_code=req.lang, device=os.environ.get("KOKORO_DEVICE") or None)
                 _preview_pipeline[req.lang] = pipeline
             tmp_dir = PREVIEW_CACHE_DIR / "tmp"
             tmp_dir.mkdir(parents=True, exist_ok=True)
