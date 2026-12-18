@@ -48,8 +48,9 @@
 ### 3.1 API endpoints
 | Method · Path | Purpose | Request | Response |
 |---|---|---|---|
-| `GET /api/meta` | voices / default / langs | — | `{"voices":[…11…],"default_voice":"am_adam","langs":{"a":"American English","b":"British English"}}` |
-| `POST /api/choose-folder` | native Qt folder picker (via `studio/choose_folder.py`), returns chosen path | JSON `{"path":str}` (relative → resolved against project root, used as start dir) | `{"ok":true,"path":str}`; 400 if picker missing/cancelled |
+| `GET /api/meta` | voices / default / langs / last dirs | — | `{"voices":[…11…],"default_voice":"am_adam","langs":{"a":"American English","b":"British English"},"last_source_dir":str,"last_output_dir":str}` |
+| `POST /api/choose-folder` | native Qt folder picker (via `studio/choose_folder.py`); starts at remembered `last_output_dir`, remembers the chosen dir | JSON `{"path":str}` (fallback start dir; relative → resolved against project root) | `{"ok":true,"path":str}`; 400 if picker missing/cancelled |
+| `POST /api/choose-book` | native EPUB file picker (starts at remembered `last_source_dir`, remembers it); parses the pick | — | same shape as `/api/book`; 400 on cancel |
 | `POST /api/book` | EPUB upload + chapter parse | multipart `file=@x.epub` | `{"name":str,"chapters":[{"index":i,"title":str,"words":int}]}` |
 | `POST /api/start` | start the (single) job | JSON `StartReq` | `{"ok":true}` or 409 |
 | `POST /api/stop` | stop running job | — | `{"ok":true}` or 409 |
@@ -97,11 +98,11 @@
 ### 3.4 UI element ids (index.html ⇄ app.js contract)
 | id | element | notes |
 |---|---|---|
-| `dropzone` | 01·Source card | drag/drop EPUB |
-| `file` | hidden input | EPUB file input |
+| `dropzone` | 01·Source card | drag/drop EPUB; click → `POST /api/choose-book` (native picker at last source dir) |
+| `file` | hidden input | legacy (unused — click opens the native picker) |
 | `bookmeta` | | chapter count / words line |
 | `voice`, `lang` | selects | from `GET /api/meta` |
-| `output` | text input | output dir |
+| `output` | text input | output dir; prefilled from `meta.last_output_dir` |
 | `keepseg` | checkbox | keep TTS segments |
 | `chlist` | 03·Chapters list | per-chapter rows + `#selcount` |
 | `startbtn` | INITIATE SYNTHESIS | `POST /api/start` |

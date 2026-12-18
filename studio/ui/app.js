@@ -203,13 +203,7 @@ async function upload(file) {
     const r = await fetch("/api/book", { method: "POST", body: fd });
     const j = await r.json().catch(() => ({}));
     if (!r.ok) { toast(j.detail || "Upload failed", true); resetDz(); return; }
-    state.book = j;
-    selection.clear();
-    j.chapters.forEach((c) => selection.add(c.index));
-    $("#dzTitle").textContent = "BOOK LOADED";
-    renderBookMeta();
-    renderChapters();
-    toast(j.chapters.length + " chapters found");
+    applyBook(j);
   } catch (e) {
     toast("Upload error: " + e, true);
     resetDz();
@@ -241,6 +235,27 @@ async function stop() {
   const r = await fetch("/api/stop", { method: "POST" });
   const j = await r.json().catch(() => ({}));
   if (!r.ok) toast(j.detail || "Stop failed", true);
+}
+
+function applyBook(j) {
+  state.book = j;
+  selection.clear();
+  j.chapters.forEach((c) => selection.add(c.index));
+  $("#dzTitle").textContent = "BOOK LOADED";
+  renderBookMeta();
+  renderChapters();
+  toast(j.chapters.length + " chapters found");
+}
+
+async function chooseBook() {
+  const r = await fetch("/api/choose-book", { method: "POST" });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    if (/dialog was closed/i.test(j.detail || "")) return;  // user cancelled
+    toast(j.detail || "Choose failed", true);
+    return;
+  }
+  applyBook(j);
 }
 
 /* ---------- output folder (02 · SETTINGS) ---------- */
@@ -332,7 +347,7 @@ function openStream() {
   const dz = $("#dropzone");
   const fileInp = $("#file");
 
-  dz.addEventListener("click", () => { if (!busy()) fileInp.click(); });
+  dz.addEventListener("click", () => { if (!busy()) chooseBook(); });
   fileInp.addEventListener("change", () => upload(fileInp.files[0]));
   ["dragenter", "dragover"].forEach((ev) =>
     dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.add("drag"); }));
@@ -376,6 +391,7 @@ function openStream() {
       vs.appendChild(o);
     });
     vs.value = meta.default_voice;
+    if (meta.last_output_dir) $("#output").value = meta.last_output_dir;
   } catch (e) { /* ignore */ }
 
   // restore state (e.g. page refresh mid-job)

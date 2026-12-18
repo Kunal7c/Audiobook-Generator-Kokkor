@@ -12,6 +12,8 @@ from pathlib import Path
 
 from tts import StopRequested, synthesise_chapter, unique_stems
 
+from .prefs import save_pref
+
 
 class Job:
     """Mutable state of the (single) synthesis job."""
@@ -115,6 +117,7 @@ def run_job():
             job.output = str(out.resolve())
             n_total = len(job.selected)
             selected = list(job.selected)
+        save_pref("last_output_dir", str(out.resolve()))
         log("info", f"Synthesising {n_total} chapter(s) → {out.resolve()}")
         job.started_at = time.time()
 

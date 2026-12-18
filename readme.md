@@ -8,11 +8,12 @@ binds to `127.0.0.1` — no cloud, no account, no telemetry.
 ## Features
 
 - **Web GUI** (one page, no build step):
-  - drag & drop (or click-to-browse) an `.epub` book
+  - drag & drop, or click to open a native picker at the last-used source folder
   - live progress: overall %, per-chapter paragraph progress, terminal-style log
   - chapter selection: individual chapters, ranges, `ALL` / `NONE`
   - output location — the **CHOOSE** button opens a native folder picker
-    that fills the field
+    that fills the field; source & output remember the last-used folder
+    across restarts
   - **Abort** mid-job — saves a partial WAV for the in-flight chapter
   - **Voice preview** (ADVANCED): type any text, hear it in the browser
     before committing to a full book
@@ -64,8 +65,8 @@ Then open <http://127.0.0.1:7860> and:
 1. **01 · Source** — drop a `.epub`; pick chapters (checkboxes,
    `ALL` / `NONE` / from–to range).
 2. **02 · Settings** — voice, language (`a` American / `b` British English),
-   output directory (type it; **OPEN** launches Dolphin at that folder,
-   creating it if missing), and optionally "keep TTS segments" for debugging. **ADVANCED** opens the voice
+   output directory (type it; **CHOOSE** opens a native picker at the last
+   used folder), and optionally "keep TTS segments" for debugging. **ADVANCED** opens the voice
    preview — type any text, hit **GENERATE**, and the WAV plays in the page.
 3. **INITIATE SYNTHESIS** — watch the overall/chapter progress and the log.
    **ABORT TRANSMISSION** stops the job and saves a partial WAV for the
@@ -94,6 +95,7 @@ Chapter selection accepts individual numbers, ranges, or a mix:
 | `gui.py` | Thin shim (~25 lines) → runs the `studio/` package web GUI |
 | `studio/app.py` | FastAPI app instance, dir constants, `/` and `/static` routes |
 | `studio/state.py` | Job lifecycle: `Job`, `log()`, `snapshot()`, worker thread |
+| `studio/prefs.py` | Last source/output folder memory (`.studio_prefs.json`, gitignored) |
 | `studio/api.py` | All `/api` endpoints (book upload, start, stop, snapshot, SSE) |
 | `studio/main.py` | `main()`: `--host` / `--port` argparse + uvicorn entry |
 | `studio/ui/` | Single-page UI: `index.html`, `style.css`, `app.js` (no build step) |

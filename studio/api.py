@@ -21,11 +21,12 @@ from pydantic import BaseModel
 from tts import AVAILABLE_VOICES, get_chapters, KPipeline, synthesise_chapter
 
 from .app import app, BASE_DIR, UPLOAD_DIR
+from .prefs import get_pref, save_pref
 from .state import job, log, run_job, snapshot
 
 
 class OpenFolderReq(BaseModel):
-    path: str
+    path: str = ""
 
 
 class StartReq(BaseModel):
@@ -42,6 +43,8 @@ def api_meta():
         "voices": AVAILABLE_VOICES,
         "default_voice": "am_adam",
         "langs": {"a": "American English", "b": "British English"},
+        "last_source_dir": get_pref("last_source_dir"),
+        "last_output_dir": get_pref("last_output_dir"),
     }
 
 
@@ -49,19 +52,24 @@ def api_meta():
 def api_choose_folder(req: OpenFolderReq):
     """Open a native Qt/KDE folder picker and return the selected path.
 
-    Relative `path` values resolve against the project root as the picker's
-    start directory. 400 if the picker can't launch; 400 with `detail` if the
-    user cancels (empty stdout / non-zero exit).
+    Starts at the last used output dir (remembered across restarts); falls
+    back to `path` (relative values resolve against the project root) or
+    ./audiobook. The chosen dir is remembered for next time. 400 if the
+    picker can't launch; 400 with `detail` if the user cancels.
     """
-    p = Path(req.path).expanduser()
-    if not p.is_absolute():
-        p = BASE_DIR / p
-    start = p.resolve()
+    last = get_pref("last_output_dir")
+    if last and Path(last).is_dir():
+        start = Path(last)
+    else:
+        p = Path(req.path).expanduser() if req.path else Path("./audiobook")
+        if not p.is_absolute():
+            p = BASE_DIR / p
+        start = p.resolve()
     start.mkdir(parents=True, exist_ok=True)
     picker = Path(__file__).parent / "choose_folder.py"
     try:
         proc = subprocess.run(
-            [sys.executable, str(picker), str(start)],
+            [sys.executable, str(picker), str(start), "dir"],
             capture_output=True, text=True, timeout=600,
         )
     except (FileNotFoundError, subprocess.TimeoutExpired):
@@ -69,7 +77,34 @@ def api_choose_folder(req: OpenFolderReq):
     chosen = proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else ""
     if proc.returncode != 0 or not chosen:
         raise HTTPException(400, "No folder selected (dialog was closed).")
+    save_pref("last_output_dir", chosen)
     return {"ok": True, "path": chosen}
+
+
+def _load_epub(dest: Path) -> dict:
+    """Parse the EPUB at `dest` and make it the active book."""
+    try:
+        chapters = get_chapters(str(dest))
+    except Exception as e:  # noqa: BLE001
+        log("error", f"Failed to parse EPUB: {type(e).__name__}: {e}")
+        raise HTTPException(500, f"Could not parse EPUB: {e}")
+    if not chapters:
+        raise HTTPException(400, "No readable chapters found in this EPUB.")
+
+    with job._lock:
+        job.epub_name = dest.name
+        job.epub_path = dest
+        job.chapters = chapters
+        job.selected = []
+        job.states = []
+    log("success", f"{len(chapters)} chapters found in {dest.name}.")
+    return {
+        "name": dest.name,
+        "chapters": [
+            {"index": i, "title": c["title"], "words": c["word_count"]}
+            for i, c in enumerate(chapters)
+        ],
+    }
 
 
 @app.post("/api/book")
@@ -89,29 +124,33 @@ def api_book(file: UploadFile):
     dest = UPLOAD_DIR / name
     dest.write_bytes(data)
     log("info", f"Book received: {name}  ({len(data) / 1e6:.1f} MB)")
+    return _load_epub(dest)
 
-    try:
-        chapters = get_chapters(str(dest))
-    except Exception as e:  # noqa: BLE001
-        log("error", f"Failed to parse EPUB: {type(e).__name__}: {e}")
-        raise HTTPException(500, f"Could not parse EPUB: {e}")
-    if not chapters:
-        raise HTTPException(400, "No readable chapters found in this EPUB.")
 
+@app.post("/api/choose-book")
+def api_choose_book():
+    """Native EPUB picker — starts at the last source dir; loads the pick."""
     with job._lock:
-        job.epub_name = name
-        job.epub_path = dest
-        job.chapters = chapters
-        job.selected = []
-        job.states = []
-    log("success", f"{len(chapters)} chapters found in {name}.")
-    return {
-        "name": name,
-        "chapters": [
-            {"index": i, "title": c["title"], "words": c["word_count"]}
-            for i, c in enumerate(chapters)
-        ],
-    }
+        if job.status in ("initializing", "running"):
+            raise HTTPException(409, "Stop the current job before loading another book.")
+    last = get_pref("last_source_dir")
+    start = Path(last).expanduser() if last and Path(last).is_dir() else UPLOAD_DIR
+    start.mkdir(parents=True, exist_ok=True)
+    picker = Path(__file__).parent / "choose_folder.py"
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(picker), str(start), "file"],
+            capture_output=True, text=True, timeout=600,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        raise HTTPException(400, "File picker could not be launched.")
+    chosen = proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else ""
+    if proc.returncode != 0 or not chosen:
+        raise HTTPException(400, "No file selected (dialog was closed).")
+    src = Path(chosen)
+    save_pref("last_source_dir", str(src.parent))
+    log("info", f"Book picked: {src.name}  ({src.stat().st_size / 1e6:.1f} MB)")
+    return _load_epub(src)
 
 
 @app.post("/api/start")

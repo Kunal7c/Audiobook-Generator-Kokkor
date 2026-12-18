@@ -10,6 +10,7 @@ audiobook/
 audiobook_test/
 preview_cache/
 *.epub
+.studio_prefs.json
 
 # Local dev files (kept out of the repo)
 make_test_epub.py
