@@ -15,10 +15,10 @@ Requirements:
 
 import argparse
 import os
-import queue
 import re
 import sys
 import threading
+import time
 import unicodedata
 from pathlib import Path
 import zipfile
@@ -180,6 +180,61 @@ def get_chapters(epub_path: str) -> list[dict]:
         chapters.append({"title": title, "text": text, "word_count": word_count})
 
     return chapters
+
+# ---------------------------------------------------------------------------
+# File naming
+# ---------------------------------------------------------------------------
+
+def safe_chapter_stem(title: str, index: int) -> str:
+    """Build a filesystem-safe WAV file stem from a chapter title.
+
+    Falls back to the legacy numeric name (``chapter_NNN``) when the title
+    is empty, a bare number, or a raw file name (e.g. ``chapter_001.xhtml``
+    — what get_chapters returns when a chapter has no heading).
+    """
+    base = f"chapter_{index + 1:03d}"
+    if not title:
+        return base
+    clean = unicodedata.normalize("NFKC", title)
+    # Drop characters a file name can't (or shouldn't) contain
+    clean = re.sub(r'[\\/:*?"<>|\x00-\x1f]', " ", clean)
+    clean = re.sub(r"\s+", " ", clean).strip(" .-_")
+    # Keep names a sane length for file managers and phones
+    if len(clean) > 100:
+        clean = clean[:100].rstrip(" .-")
+    if not clean:
+        return base
+    # Bare number, or a raw file name → keep the predictable numeric name
+    if re.fullmatch(r"\d{1,4}", clean):
+        return base
+    if re.search(r"\.(x?html?|xml|txt|epub)$", clean, re.IGNORECASE):
+        return base
+    return clean
+
+
+def unique_stems(chapters) -> dict:
+    """Map original 0-based index → unique, filesystem-safe file stem.
+
+    ``chapters`` is a list of (index, chapter_dict) pairs. Duplicate
+    titles get a " (2)", " (3)" suffix so no two chapters overwrite
+    each other's WAV.
+    """
+    used: set = set()
+    occurrences: dict = {}
+    stems: dict = {}
+    for idx, ch in chapters:
+        stem = safe_chapter_stem(ch.get("title", ""), idx)
+        if stem in used:
+            n = occurrences.get(stem, 0) + 1
+            while f"{stem} ({n})" in used:
+                n += 1
+            stem = f"{stem} ({n})"
+        else:
+            occurrences[stem] = 1
+        used.add(stem)
+        stems[idx] = stem
+    return stems
+
 
 # ---------------------------------------------------------------------------
 # TTS synthesis
@@ -369,6 +424,7 @@ def synthesise_chapter(
     progress_cb=None,
     stop_event: threading.Event | None = None,
     batch_size: int | None = None,
+    file_stem: str | None = None,
 ) -> Path:
     """
     Synthesise one chapter.
@@ -387,14 +443,17 @@ def synthesise_chapter(
         when the chapter WAV is written, with
         {"type": "chapter_partial", ...} when stopped mid-chapter, and with
         {"type": "warn", "msg": str} for non-fatal warnings.
-    - stop_event: anything with .is_set() (threading.Event or
-        multiprocessing.Event); if set, the chapter aborts cleanly at the
+    - stop_event: anything with .is_set() (threading.Event); if set, the
+        chapter aborts cleanly at the
         next batch boundary (partial audio is saved, StopRequested raised).
     - batch_size: max phoneme-chunks to combine per KModel call (0 = legacy
         one-call-per-chunk). None → $KOKORO_BATCH_SIZE (default 10).
     - verbose: kept for backward compatibility; output now flows via
         progress_cb regardless of this flag.
+    - file_stem: filesystem-safe stem for the output WAV (no .wav). None →
+        legacy numeric name ``chapter_NNN``.
     """
+    stem = file_stem or f"chapter_{chapter_index + 1:03d}"
     chapter_dir.mkdir(parents=True, exist_ok=True)
 
     if batch_size is None:
@@ -457,6 +516,8 @@ def synthesise_chapter(
                     raise StopRequested
                 para_audio: list[np.ndarray] = []
                 for _, _, audio in pipeline(paragraph, voice=voice):
+                    if stop_event is not None and stop_event.is_set():
+                        raise StopRequested
                     audio = _to_np_audio(audio)
                     if audio is None:
                         continue
@@ -473,7 +534,7 @@ def synthesise_chapter(
         # Save whatever audio was completed before the interrupt
         if all_audio:
             merged = np.concatenate(all_audio).astype(np.float32)
-            output_path = chapter_dir.parent / f"chapter_{chapter_index + 1:03d}_partial.wav"
+            output_path = chapter_dir.parent / f"{stem}_partial.wav"
             sf.write(str(output_path), merged, SAMPLE_RATE)
             duration_min = len(merged) / SAMPLE_RATE / 60
             if progress_cb:
@@ -484,7 +545,7 @@ def synthesise_chapter(
         return None
 
     merged = np.concatenate(all_audio).astype(np.float32)
-    output_path = chapter_dir.parent / f"chapter_{chapter_index + 1:03d}.wav"
+    output_path = chapter_dir.parent / f"{stem}.wav"
     sf.write(str(output_path), merged, SAMPLE_RATE)
 
     duration_min = len(merged) / SAMPLE_RATE / 60
@@ -492,90 +553,6 @@ def synthesise_chapter(
         progress_cb({"type": "chapter_done", "path": str(output_path), "duration_min": duration_min})
     return output_path
 
-
-def worker_main(
-    lang_code: str,
-    voice: str,
-    output_dir: str,
-    chapter_texts: dict,
-    chapter_queue,
-    out_queue,
-    stop_event,
-    keep_segments: bool = False,
-    batch_size: int | None = None,
-):
-    """Multi-worker synthesis entry point — runs in a spawned Process.
-
-    Module-level so it is picklable by multiprocessing (spawn context).
-    Builds its own KPipeline (device from $KOKORO_DEVICE), then loops:
-    pull a chapter index off ``chapter_queue`` → synthesise quietly
-    (stop_event checked at each batch boundary via synthesise_chapter) →
-    post progress events to ``out_queue`` → clean up segment files unless
-    ``keep_segments`` (the worker owns its own cleanup, mirroring CLI/GUI).
-
-    Every progress event (para / chapter_done / chapter_partial, plus the
-    extra chapter_start / chapter_error types) is augmented with "index":
-    the chapter index it belongs to. A final {"type": "worker_done"} event
-    is posted on a clean exit.
-
-    Args:
-        lang_code: Kokoro language code ("a"/"b").
-        voice: Kokoro voice ID.
-        output_dir: str path; chapter WAVs land in it as chapter_NNN.wav.
-        chapter_texts: {chapter_index: chapter_text} for everything queued.
-        chapter_queue: multiprocessing.Queue of 0-based chapter indices.
-        out_queue: multiprocessing.Queue this worker posts events to.
-        stop_event: Event with .is_set(); checked at batch boundaries.
-        keep_segments: keep per-segment debug WAVs when True.
-        batch_size: as synthesise_chapter (None → $KOKORO_BATCH_SIZE).
-    """
-    out = Path(output_dir)
-    out.mkdir(parents=True, exist_ok=True)
-    pipeline = KPipeline(lang_code=lang_code, device=os.environ.get("KOKORO_DEVICE") or None)
-
-    while True:
-        try:
-            idx = chapter_queue.get(timeout=1)
-        except queue.Empty:
-            break
-        chapter_dir = out / f"chapter_{idx + 1:03d}_segments"
-
-        def cb(ev: dict, _idx=idx):
-            out_queue.put({**ev, "index": _idx})
-
-        out_queue.put({"type": "chapter_start", "index": idx})
-        try:
-            synthesise_chapter(
-                pipeline=pipeline,
-                text=chapter_texts[idx],
-                voice=voice,
-                chapter_dir=chapter_dir,
-                chapter_index=idx,
-                verbose=False,
-                progress_cb=cb,
-                stop_event=stop_event,
-                batch_size=batch_size,
-            )
-        except StopRequested:
-            break  # partial (if any) already saved + reported via the cb
-        except Exception as exc:  # noqa: BLE001 — report, keep pulling
-            out_queue.put({
-                "type": "chapter_error", "index": idx,
-                "error": f"{type(exc).__name__}: {exc}",
-            })
-        finally:
-            if not keep_segments and chapter_dir.exists():
-                for seg_file in chapter_dir.glob("seg_*.wav"):
-                    try:
-                        seg_file.unlink()
-                    except OSError:
-                        pass
-                try:
-                    chapter_dir.rmdir()
-                except OSError:
-                    pass  # not empty, leave it
-
-    out_queue.put({"type": "worker_done"})
 
 
 # ---------------------------------------------------------------------------
@@ -728,6 +705,8 @@ def main():
     print(f"🎙  Initialising Kokoro TTS  (lang={args.lang}, voice={args.voice})")
     pipeline = KPipeline(lang_code=args.lang, device=_device())
 
+    stems = unique_stems(chapters)
+
     print(f"🔊 Synthesising {len(chapters)} chapter(s) → {output_dir}/\n")
 
     def make_cli_cb(verbose: bool):
@@ -761,6 +740,7 @@ def main():
                     verbose=not args.quiet,
                     progress_cb=make_cli_cb(not args.quiet),
                     batch_size=args.batch_size,
+                    file_stem=stems[chapter_index],
                 )
             except StopRequested:
                 raise  # bubble up to outer handler

@@ -20,11 +20,10 @@
 set -u
 
 # --- Locate the project (marker file: gui.py) --------------------------------
-DEFAULT_PROJECT_DIR="/home/kunalc/SATA1TB/AI/dpHarness/tts-book-download"
-
 is_project() { [ -f "$1/gui.py" ]; }
 
 SCRIPT_DIR="$(dirname "$(readlink -f "$0" 2>/dev/null || realpath "$0" 2>/dev/null || printf '%s\n' "$0")")"
+DEFAULT_PROJECT_DIR="$SCRIPT_DIR"
 
 PROJECT_DIR=""
 if [ -n "${AUDIOPROJECT_DIR:-}" ] && is_project "$AUDIOPROJECT_DIR"; then

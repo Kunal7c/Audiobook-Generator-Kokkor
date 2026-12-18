@@ -11,7 +11,8 @@ binds to `127.0.0.1` — no cloud, no account, no telemetry.
   - drag & drop (or click-to-browse) an `.epub` book
   - live progress: overall %, per-chapter paragraph progress, terminal-style log
   - chapter selection: individual chapters, ranges, `ALL` / `NONE`
-  - output location by manual input **or** an in-page folder picker
+  - output location — the **CHOOSE** button opens a native folder picker
+    that fills the field
   - **Abort** mid-job — saves a partial WAV for the in-flight chapter
   - **Voice preview** (ADVANCED): type any text, hear it in the browser
     before committing to a full book
@@ -63,14 +64,16 @@ Then open <http://127.0.0.1:7860> and:
 1. **01 · Source** — drop a `.epub`; pick chapters (checkboxes,
    `ALL` / `NONE` / from–to range).
 2. **02 · Settings** — voice, language (`a` American / `b` British English),
-   output directory (type it, or use **▸ BROWSE** to pick a folder), and
-   optionally "keep TTS segments" for debugging. **ADVANCED** opens the voice
+   output directory (type it; **OPEN** launches Dolphin at that folder,
+   creating it if missing), and optionally "keep TTS segments" for debugging. **ADVANCED** opens the voice
    preview — type any text, hit **GENERATE**, and the WAV plays in the page.
 3. **INITIATE SYNTHESIS** — watch the overall/chapter progress and the log.
    **ABORT TRANSMISSION** stops the job and saves a partial WAV for the
    in-flight chapter.
 4. WAVs appear in the chosen output directory (`./audiobook` by default):
-   `chapter_001.wav`, `chapter_002.wav`, … — 24 kHz mono.
+   named after each chapter's title (e.g. `Chapter 1 - Hero Journey Begins.wav`) — 24 kHz mono.
+   Chapters with no usable heading (or a duplicate title) fall back to
+   `chapter_NNN.wav` / `Title (2).wav`.
 
 ## Run the CLI
 

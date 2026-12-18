@@ -243,81 +243,31 @@ async function stop() {
   if (!r.ok) toast(j.detail || "Stop failed", true);
 }
 
-/* ---------- folder picker (02 · SETTINGS) ---------- */
-const dm = { dir: "", parent: null, exists: false };
-
-function dmRow(name, path, isUp) {
-  const row = document.createElement("div");
-  row.className = "dm-row" + (isUp ? " up" : "");
-  row.title = path;
-  row.innerHTML = '<span class="ico">' + (isUp ? "↑" : "▸") + '</span><span class="nm"></span>';
-  row.querySelector(".nm").textContent = name;
-  row.addEventListener("click", () => dmLoad(path));
-  return row;
+/* ---------- output folder (02 · SETTINGS) ---------- */
+function appendLog(level, msg) {
+  const box = $("#console");
+  const d = document.createElement("div");
+  d.className = "line " + (level || "info");
+  d.textContent = "[" + new Date().toTimeString().slice(0, 8) + "] " + msg;
+  box.appendChild(d);
+  box.scrollTop = box.scrollHeight;
 }
 
-function renderCrumbs() {
-  const el = $("#dmCrumbs");
-  el.innerHTML = "";
-  const parts = dm.dir.split("/").filter(Boolean);
-  const segs = [{ label: "/", path: "/" }];
-  let acc = "";
-  for (const p of parts) { acc += "/" + p; segs.push({ label: p, path: acc }); }
-  segs.forEach((s, i) => {
-    const here = i === segs.length - 1;
-    const c = document.createElement("span");
-    c.className = "crumb" + (here ? " here" : "") + (here && !dm.exists ? " missing" : "");
-    c.textContent = s.label;
-    c.title = s.path;
-    if (!here) c.addEventListener("click", () => dmLoad(s.path));
-    el.appendChild(c);
-    if (!here) {
-      const sep = document.createElement("span");
-      sep.className = "csep";
-      sep.textContent = " / ";
-      el.appendChild(sep);
-    }
-  });
-}
-
-function renderDirList(j) {
-  const el = $("#dmList");
-  el.innerHTML = "";
-  if (dm.parent) el.appendChild(dmRow("..", dm.parent, true));
-  if (!j.exists) {
-    el.insertAdjacentHTML("beforeend", '<div class="empty">PATH DOES NOT EXIST YET — SELECT WILL CREATE IT</div>');
-  } else if (!j.dirs.length) {
-    el.insertAdjacentHTML("beforeend", '<div class="empty">NO SUBDIRECTORIES</div>');
-  } else {
-    for (const d of j.dirs) el.appendChild(dmRow(d.name, d.path, false));
-  }
-}
-
-async function dmLoad(path) {
-  const q = path ? "?path=" + encodeURIComponent(path) : "";
-  let j;
+async function chooseFolder() {
+  const path = $("#output").value.trim() || "./audiobook";
   try {
-    const r = await fetch("/api/dirs" + q);
-    j = await r.json().catch(() => ({}));
-    if (!r.ok || typeof j.dir !== "string") throw new Error((j && j.detail) || "bad response");
+    const r = await fetch("/api/choose-folder", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path }),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) { toast(j.detail || "Choose failed", true); return; }
+    $("#output").value = j.path;
+    appendLog("info", "Output folder set to " + j.path);
   } catch (e) {
-    toast("Folder picker error: " + e, true);
-    return;
+    toast("Choose failed: " + e, true);
   }
-  dm.dir = j.dir;
-  dm.parent = j.parent;
-  dm.exists = !!j.exists;
-  renderCrumbs();
-  renderDirList(j);
-}
-
-function openDirModal() {
-  $("#dirmodal").classList.remove("hidden");
-  dmLoad($("#output").value.trim());
-}
-
-function closeDirModal() {
-  $("#dirmodal").classList.add("hidden");
 }
 
 /* ---------- voice preview (02 · SETTINGS) ---------- */
@@ -409,21 +359,8 @@ function openStream() {
     if (busy()) stop(); else start();
   });
 
-  // folder picker
-  $("#browseBtn").addEventListener("click", openDirModal);
-  $("#dmClose").addEventListener("click", closeDirModal);
-  $("#dmCancel").addEventListener("click", closeDirModal);
-  $("#dmSelect").addEventListener("click", () => {
-    $("#output").value = dm.dir;
-    closeDirModal();
-    toast("Output location set → " + dm.dir);
-  });
-  $("#dirmodal").addEventListener("click", (e) => {
-    if (e.target.id === "dirmodal") closeDirModal();
-  });
-  document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && !$("#dirmodal").classList.contains("hidden")) closeDirModal();
-  });
+  // open output folder in Dolphin (02 · SETTINGS)
+  $("#chooseBtn").addEventListener("click", chooseFolder);
 
   // voice preview (02 · SETTINGS)
   $("#vp-toggle").addEventListener("click", vpToggle);

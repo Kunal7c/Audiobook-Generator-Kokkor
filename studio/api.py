@@ -1,13 +1,15 @@
 # ---------------------------------------------------------------------------
 # studio/api.py — /api endpoints
-# Responsibility: the HTTP surface only (meta, dirs, book upload, start,
-# stop, snapshot, SSE stream). Job mutation goes through state.py; the
+# Responsibility: the HTTP surface only (meta, choose-folder, book upload,
+# start, stop, snapshot, SSE stream). Job mutation goes through state.py; the
 # `GET /` route and static files live in app.py.
 # ---------------------------------------------------------------------------
 """FastAPI endpoints (verbatim from legacy gui.py L224-405)."""
 import hashlib
 import json
 import os
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -20,6 +22,10 @@ from tts import AVAILABLE_VOICES, get_chapters, KPipeline, synthesise_chapter
 
 from .app import app, BASE_DIR, UPLOAD_DIR
 from .state import job, log, run_job, snapshot
+
+
+class OpenFolderReq(BaseModel):
+    path: str
 
 
 class StartReq(BaseModel):
@@ -39,51 +45,31 @@ def api_meta():
     }
 
 
-@app.get("/api/dirs")
-def api_dirs(path: str = ""):
-    """Directory browser for the in-page folder picker (read-only, no worker).
+@app.post("/api/choose-folder")
+def api_choose_folder(req: OpenFolderReq):
+    """Open a native Qt/KDE folder picker and return the selected path.
 
-    `path` optional; empty → workspace dir (fall back to $HOME). Relative
-    paths resolve against the workspace dir; `~`, `..` and symlinks are
-    resolved deterministically. Never raises on bad input (nonexistent
-    paths, files, odd strings) — returns a well-formed payload with
-    `exists: false` and empty `dirs[]` instead.
+    Relative `path` values resolve against the project root as the picker's
+    start directory. 400 if the picker can't launch; 400 with `detail` if the
+    user cancels (empty stdout / non-zero exit).
     """
-    home = Path.home()
-
-    def start_dir() -> Path:
-        return BASE_DIR if BASE_DIR.is_dir() else home
-
+    p = Path(req.path).expanduser()
+    if not p.is_absolute():
+        p = BASE_DIR / p
+    start = p.resolve()
+    start.mkdir(parents=True, exist_ok=True)
+    picker = Path(__file__).parent / "choose_folder.py"
     try:
-        if not path:
-            d = start_dir()
-        else:
-            p = Path(path).expanduser()
-            d = p if p.is_absolute() else start_dir() / p
-        d = d.resolve()
-    except (OSError, RuntimeError, ValueError):
-        d = start_dir()
-
-    exists = d.is_dir()
-    parent = d.parent if d != d.parent else None
-    entries = []
-    if exists:
-        try:
-            for e in d.iterdir():
-                try:
-                    if e.is_dir():
-                        entries.append({"name": e.name, "path": str(e)})
-                except OSError:
-                    pass
-        except OSError:
-            entries = []
-    entries.sort(key=lambda x: (x["name"].lower(), x["name"]))
-    return {
-        "dir": str(d),
-        "parent": str(parent) if parent else None,
-        "exists": exists,
-        "dirs": entries,
-    }
+        proc = subprocess.run(
+            [sys.executable, str(picker), str(start)],
+            capture_output=True, text=True, timeout=600,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        raise HTTPException(400, "Folder picker could not be launched.")
+    chosen = proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else ""
+    if proc.returncode != 0 or not chosen:
+        raise HTTPException(400, "No folder selected (dialog was closed).")
+    return {"ok": True, "path": chosen}
 
 
 @app.post("/api/book")

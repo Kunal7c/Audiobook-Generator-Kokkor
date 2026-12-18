@@ -10,7 +10,7 @@ import threading
 import time
 from pathlib import Path
 
-from tts import StopRequested, synthesise_chapter
+from tts import StopRequested, synthesise_chapter, unique_stems
 
 
 class Job:
@@ -100,7 +100,7 @@ def make_cb(st: dict):
 
 
 def run_job():
-    """Worker thread: synthesise all selected chapters in order."""
+    """Worker thread: synthesise all selected chapters in order (in-process)."""
     try:
         log("info", f"Initialising Kokoro pipeline (lang={job.lang}, voice={job.voice})…")
         from kokoro import KPipeline
@@ -117,6 +117,8 @@ def run_job():
             selected = list(job.selected)
         log("info", f"Synthesising {n_total} chapter(s) → {out.resolve()}")
         job.started_at = time.time()
+
+        stems = unique_stems([(i, job.chapters[i]) for i in selected])
 
         for pos, idx in enumerate(selected, start=1):
             if job._stop.is_set():
@@ -138,6 +140,7 @@ def run_job():
                     verbose=False,
                     progress_cb=make_cb(st),
                     stop_event=job._stop,
+                    file_stem=stems[idx],
                 )
             except StopRequested:
                 with job._lock:

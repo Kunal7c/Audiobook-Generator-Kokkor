@@ -10,7 +10,7 @@
 >   gitignored). Subagents update `spec.md` §3–§4 for their task line.
 
 ## 1 · Environment
-- Workspace: `/home/kunalc/SATA1TB/AI/dpHarness/tts-book-download`
+- Workspace: repo root (this directory)
 - Python 3.12.13 (conda env `archAI1`). GUI venv `.venv/` built with
   `--system-site-packages` (fastapi 0.141.1, uvicorn 0.52.4, python-multipart).
   Rebuild: `python3 -m venv --system-site-packages .venv && .venv/bin/pip install fastapi "uvicorn[standard]" python-multipart`
@@ -27,8 +27,8 @@
 | File | Responsibility | Load when |
 |---|---|---|
 | `studio/app.py` | FastAPI app instance, dir constants (`BASE_DIR`, `UPLOAD_DIR`, `UI_DIR`), `GET /`, `/static` mount | touching routing / static serving |
-| `studio/state.py` | Job lifecycle: `Job`, `job`, `log()`, `snapshot()`, `make_cb()`, `run_job()` | touching job state / worker |
-| `studio/api.py` | All `/api` endpoints (meta, dirs, book, start, stop, snapshot, stream, preview) | touching endpoints |
+| `studio/state.py` | Job lifecycle: `Job`, `job`, `log()`, `snapshot()`, `make_cb()`, `run_job()` | touching job state |
+| `studio/api.py` | All `/api` endpoints (meta, choose-folder, book, start, stop, snapshot, stream, preview) | touching endpoints |
 | `studio/main.py` | `main()`: argparse `--host/--port`, uvicorn entry | touching startup |
 | `studio/ui/index.html` | HTML layout, element ids (contract §3.4) | touching UI layout/ids |
 | `studio/ui/style.css` | Styles + classes | touching appearance |
@@ -49,7 +49,7 @@
 | Method · Path | Purpose | Request | Response |
 |---|---|---|---|
 | `GET /api/meta` | voices / default / langs | — | `{"voices":[…11…],"default_voice":"am_adam","langs":{"a":"American English","b":"British English"}}` |
-| `GET /api/dirs?q=` | folder browser | `?q=<abs path>` | dir listing JSON |
+| `POST /api/choose-folder` | native Qt folder picker (via `studio/choose_folder.py`), returns chosen path | JSON `{"path":str}` (relative → resolved against project root, used as start dir) | `{"ok":true,"path":str}`; 400 if picker missing/cancelled |
 | `POST /api/book` | EPUB upload + chapter parse | multipart `file=@x.epub` | `{"name":str,"chapters":[{"index":i,"title":str,"words":int}]}` |
 | `POST /api/start` | start the (single) job | JSON `StartReq` | `{"ok":true}` or 409 |
 | `POST /api/stop` | stop running job | — | `{"ok":true}` or 409 |
@@ -108,7 +108,7 @@
 | `pill`, `pilltxt`, `ppct`, `pfill`, `parafill` | 04·Progress | overall % |
 | `curch` | | current chapter line |
 | `console` | 04·Log | terminal-style log |
-| `dirmodal` | folder picker modal | `GET /api/dirs` |
+| `chooseBtn` | CHOOSE (output folder) | `POST /api/choose-folder`, fills `#output` |
 | `toast` | toast | transient messages |
 | `vp-toggle` … `vp-status` | voice-preview block | §3.3 (T1b done 2026-08-27) |
 
@@ -116,7 +116,9 @@
 - `AVAILABLE_VOICES: list[str]` (11 voices, §3.2)
 - `StopRequested` (exception — stop requested)
 - `get_chapters(epub_path: str) -> list[dict]` — `{"index":i,"title":str,"word_count":int,"text":str,…}` (keys used: `index,title,word_count,text`)
-- `synthesise_chapter(pipeline, text, voice, chapter_dir, chapter_index, verbose=True, progress_cb=None, stop_event=None) -> Path`
+- `synthesise_chapter(pipeline, text, voice, chapter_dir, chapter_index, verbose=True, progress_cb=None, stop_event=None, batch_size=None, file_stem=None) -> Path`
+  - `file_stem`: filesystem-safe output WAV stem (no `.wav`); `None` → `chapter_NNN`
+- `safe_chapter_stem(title, index) -> str` · `unique_stems(chapters) -> dict` — title-based file naming; duplicates get ` (2)`, ` (3)` suffixes
   - `progress_cb(dict)`: `{"type":"para","para":n,"total_paras":t,"preview":str}` and `{"type":"chapter_done","path":str,"duration_min":float}`
 - CLI: `.venv/bin/python tts.py book.epub --voice am_adam --lang a --chapters 1,3 --output ./audiobook` · `--list-voices` · `--list-chapters`
 

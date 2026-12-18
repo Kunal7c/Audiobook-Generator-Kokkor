@@ -62,7 +62,7 @@
       <label class="fld"><span>OUTPUT LOCATION</span>
         <div class="outrow">
           <input id="output" class="text" type="text" value="./audiobook" spellcheck="false">
-          <button type="button" class="mini" id="browseBtn" title="Browse the server filesystem">▸ BROWSE</button>
+          <button type="button" class="mini" id="chooseBtn" title="Pick a folder with a file dialog">CHOOSE</button>
         </div>
       </label>
       <div class="row">
@@ -109,22 +109,6 @@
     </div>
   </section>
 </main>
-
-<!-- ============ folder picker modal (D2) ============ -->
-<div id="dirmodal" class="modal hidden">
-  <div class="modal-box">
-    <div class="modal-h">
-      <span>SELECT OUTPUT DIRECTORY</span>
-      <button type="button" class="mini" id="dmClose" title="Close">✕</button>
-    </div>
-    <div id="dmCrumbs" class="dm-crumbs"></div>
-    <div id="dmList" class="dm-list"></div>
-    <div class="dm-f">
-      <button type="button" class="big small" id="dmSelect">SELECT THIS DIRECTORY</button>
-      <button type="button" class="mini" id="dmCancel">CANCEL</button>
-    </div>
-  </div>
-</div>
 
 <div id="toast"></div>
 
